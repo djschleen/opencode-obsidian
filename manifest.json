@@ -1,0 +1,10 @@
+{
+  "id": "opencode-sidebar",
+  "name": "OpenCode Sidebar",
+  "version": "0.1.0",
+  "description": "Chat with OpenCode AI about your notes in the sidebar",
+  "author": "Your Name",
+  "authorUrl": "",
+  "isDesktopOnly": true,
+  "minAppVersion": "1.0.0"
+}

@@ -1,0 +1,20 @@
+{
+  "name": "opencode-sidebar",
+  "version": "0.1.0",
+  "description": "Chat with OpenCode AI about your notes in the sidebar",
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "tsc && cp manifest.json dist/",
+    "dev": "tsc -w"
+  },
+  "keywords": ["obsidian", "plugin", "opencode", "ai"],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "devDependencies": {
+    "@types/node": "^25.3.3",
+    "esbuild": "^0.27.3",
+    "obsidian": "^1.12.3",
+    "typescript": "^5.9.3"
+  }
+}
