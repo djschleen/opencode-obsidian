@@ -26,14 +26,14 @@ An Obsidian plugin that embeds opencode as an AI chat assistant in the sidebar, 
 │                     ▼                             │
 │         ┌─────────────────────┐                  │
 │         │  opencode serve     │                  │
-│         │  (localhost:5170)   │                  │
+│         │  (localhost:4096)   │                  │
 │         └─────────────────────┘                  │
 └─────────────────────────────────────────────────┘
 ```
 
 ### Components
 
-1. **Backend Process Manager** - Spawns and manages `opencode serve` on port 5170
+1. **Backend Process Manager** - Spawns and manages `opencode serve` on port 4096
 2. **API Client** - Communicates with opencode server over HTTP REST API
 3. **Sidebar UI** - React components for chat interface
 
@@ -79,13 +79,13 @@ An Obsidian plugin that embeds opencode as an AI chat assistant in the sidebar, 
 
 ```typescript
 // On plugin load
-const serverProcess = spawn('opencode', ['serve', '--port', '5170'], {
+const serverProcess = spawn('opencode', ['serve', '--port', '4096'], {
   cwd: vaultPath,
   stdio: ['ignore', 'pipe', 'pipe']
 });
 
 // Wait for health check
-await waitForServer('http://localhost:5170/global/health');
+await waitForServer('http://localhost:4096/global/health');
 ```
 
 ### Sending Messages
@@ -105,7 +105,7 @@ async function sendMessage(sessionId: string, content: string, contextMode: stri
     parts.unshift({ type: 'text', content: `Context from ${notePath}:\n\n${noteContent}` });
   }
   
-  const response = await fetch(`http://localhost:5170/session/${sessionId}/message`, {
+  const response = await fetch(`http://localhost:4096/session/${sessionId}/message`, {
     method: 'POST',
     body: JSON.stringify({ parts })
   });
@@ -132,7 +132,7 @@ async function sendMessage(sessionId: string, content: string, contextMode: stri
 
 ## Configuration
 
-- Server port (default: 5170)
+- Server port (default: 4096)
 - Default context mode
 - Model selection (if supported by opencode)
 
@@ -144,7 +144,7 @@ The plugin exposes settings in **Settings → Plugins → OpenCode Sidebar**:
 
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
-| Server Port | number | 5170 | Port for opencode server |
+| Server Port | number | 4096 | Port for opencode server |
 | Auto-start Server | toggle | true | Start server when Obsidian opens |
 | Show in Sidebar | toggle | true | Show sidebar icon on load |
 
@@ -174,7 +174,7 @@ The plugin exposes settings in **Settings → Plugins → OpenCode Sidebar**:
   "author": "Your Name",
   "settings": {
     "defaults": {
-      "serverPort": 5170,
+      "serverPort": 4096,
       "autoStartServer": true,
       "defaultContext": "current"
     }

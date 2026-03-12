@@ -1,4 +1,4 @@
-import { App, Plugin, PluginSettingTab, Setting, View, WorkspaceLeaf } from 'obsidian';
+import { App, Plugin, PluginSettingTab, Setting, View, WorkspaceLeaf, requestUrl } from 'obsidian';
 import { spawn, ChildProcess } from 'child_process';
 
 interface OpenCodeSettings {
@@ -10,7 +10,7 @@ interface OpenCodeSettings {
 }
 
 const DEFAULT_SETTINGS: OpenCodeSettings = {
-  serverPort: 5170,
+  serverPort: 4096,
   autoStartServer: true,
   defaultContext: 'current',
   vaultPath: '',
@@ -22,6 +22,8 @@ export default class OpenCodeSidebar extends Plugin {
   private processManager: ProcessManager | null = null;
   private apiClient: OpenCodeApiClient | null = null;
   private sidebarView: OpenCodeSidebarView | null = null;
+  public isServerReady = false;
+  public serverError: string | null = null;
 
   async onload() {
     await this.loadSettings();
@@ -55,11 +57,14 @@ export default class OpenCodeSidebar extends Plugin {
     const leaves = workspace.getLeavesOfType('opencode-sidebar');
     
     if (leaves.length > 0) {
+      // If it's already open, we detach it (toggle off)
       workspace.detachLeavesOfType('opencode-sidebar');
     } else {
-      const leaf = workspace.getLeftLeaf(false);
+      // Otherwise, open it in the right sidebar
+      const leaf = workspace.getRightLeaf(false);
       if (leaf) {
-        await leaf.setViewState({ type: 'opencode-sidebar' });
+        await leaf.setViewState({ type: 'opencode-sidebar', active: true });
+        workspace.revealLeaf(leaf);
       }
     }
   }
@@ -251,28 +256,60 @@ export default class OpenCodeSidebar extends Plugin {
   }
 
   async startServer() {
+    console.log('OpenCode: Initializing server startup...');
+    
+    // Log PATH to help debug spawn errors
+    console.log('OpenCode: Current process.env.PATH:', process.env.PATH);
+
     if (this.processManager) {
+      console.log('OpenCode: Process manager already exists, skipping initialization.');
       return;
     }
+
+    this.apiClient = new OpenCodeApiClient(this.settings.serverPort);
+
+    // First check if a server is already running
+    try {
+      console.log(`OpenCode: Checking for existing server on port ${this.settings.serverPort}...`);
+      await this.apiClient.waitForReady(5); // Short wait to check if already up
+      console.log('OpenCode: Server already running locally. Using existing instance.');
+      this.isServerReady = true;
+      this.serverError = null;
+      if (this.sidebarView) {
+        this.sidebarView.setReady(true);
+      }
+      return;
+    } catch {
+      // Not running, proceed to start
+      console.log('OpenCode: No existing server found. Proceeding to start new instance.');
+    }
+
+    const vaultPath = this.settings.vaultPath || (this.app.vault.adapter as any).getBasePath?.() || this.app.vault.getRoot().path;
+    console.log(`OpenCode: Starting process with binary: "${this.settings.openCodePath}" in path: "${vaultPath}"`);
 
     this.processManager = new ProcessManager(
       this.settings.openCodePath,
       this.settings.serverPort,
-      this.settings.vaultPath || this.app.vault.getRoot().path
+      vaultPath
     );
 
     try {
       await this.processManager.start();
-      this.apiClient = new OpenCodeApiClient(this.settings.serverPort);
+      console.log('OpenCode: Process started, waiting for health check to pass...');
       await this.apiClient.waitForReady();
+      console.log('OpenCode: Health check passed. Server is ready.');
       
+      this.isServerReady = true;
+      this.serverError = null;
       if (this.sidebarView) {
         this.sidebarView.setReady(true);
       }
     } catch (error) {
-      console.error('Failed to start OpenCode server:', error);
+      console.error('OpenCode: Failed to start server:', error);
+      this.isServerReady = false;
+      this.serverError = `Failed to start OpenCode server: ${error instanceof Error ? error.message : String(error)}`;
       if (this.sidebarView) {
-        this.sidebarView.setError('Failed to start OpenCode server. Check that opencode is installed.');
+        this.sidebarView.setError(this.serverError);
       }
     }
   }
@@ -283,6 +320,8 @@ export default class OpenCodeSidebar extends Plugin {
       this.processManager = null;
       this.apiClient = null;
     }
+    this.isServerReady = false;
+    this.serverError = null;
   }
 
   getApiClient(): OpenCodeApiClient | null {
@@ -317,12 +356,14 @@ class ProcessManager {
 
   async start(): Promise<void> {
     return new Promise((resolve, reject) => {
+      console.log(`OpenCode: Spawning process: ${this.openCodePath} serve --port ${this.port}`);
       this.process = spawn(this.openCodePath, ['serve', '--port', String(this.port)], {
         cwd: this.vaultPath,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
 
-      if (!this.process.stdout || !this.process.stderr || !this.process) {
+      if (!this.process || !this.process.stdout || !this.process.stderr) {
+        console.error('OpenCode: Failed to initialize process streams.');
         reject(new Error('Failed to spawn process'));
         return;
       }
@@ -330,25 +371,44 @@ class ProcessManager {
       let startupOutput = '';
       
       this.process.stdout.on('data', (data: Buffer) => {
-        startupOutput += data.toString();
-        if (startupOutput.includes('ready') || startupOutput.includes('listening')) {
+        const str = data.toString();
+        startupOutput += str;
+        console.log('OpenCode (stdout):', str.trim());
+        
+        if (startupOutput.toLowerCase().includes('ready') || startupOutput.toLowerCase().includes('listening')) {
+          console.log('OpenCode: Detected ready signal in stdout.');
           resolve();
         }
       });
 
       this.process.stderr.on('data', (data: Buffer) => {
-        console.error('OpenCode stderr:', data.toString());
+        const str = data.toString();
+        console.error('OpenCode (stderr):', str.trim());
       });
 
-      this.process.on('error', (error: Error) => {
-        reject(error);
+      this.process.on('spawn', () => {
+        console.log(`OpenCode: Process spawned successfully with PID: ${this.process?.pid}`);
       });
 
+      this.process.on('error', (error: any) => {
+        console.error('OpenCode: Process error:', error);
+        if (error.code === 'ENOENT') {
+          reject(new Error(`Binary not found: "${this.openCodePath}". Please ensure it is installed and in your PATH, or provide the full absolute path in settings.`));
+        } else {
+          reject(error);
+        }
+      });
+
+      this.process.on('exit', (code, signal) => {
+        console.log(`OpenCode: Process exited with code ${code} and signal ${signal}`);
+        this.process = null;
+      });
+
+      // Fail-safe timeout
       setTimeout(() => {
         if (this.process) {
+          console.log('OpenCode: Startup timeout reached, assuming process is running and proceeding...');
           resolve();
-        } else {
-          reject(new Error('Process startup timeout'));
         }
       }, 5000);
     });
@@ -374,56 +434,104 @@ class OpenCodeApiClient {
     this.baseUrl = `http://localhost:${port}`;
   }
 
-  async waitForReady(): Promise<void> {
-    const maxAttempts = 30;
+  async waitForReady(maxAttempts = 30): Promise<void> {
+    console.log(`OpenCode: Waiting for server to be ready (max attempts: ${maxAttempts})...`);
     for (let i = 0; i < maxAttempts; i++) {
       try {
-        const response = await fetch(`${this.baseUrl}/global/health`);
-        if (response.ok) {
+        const url = `${this.baseUrl}/global/health`;
+        const response = await requestUrl({ url, method: 'GET', throw: false });
+        if (response.status >= 200 && response.status < 300) {
+          console.log(`OpenCode: Server is healthy at ${url}`);
           return;
         }
-      } catch {
+        console.log(`OpenCode: Health check returned status ${response.status}`);
+      } catch (e) {
         // Server not ready yet
+        if (i % 5 === 0 && i > 0) {
+          console.log(`OpenCode: Still waiting for server (${i}/${maxAttempts})...`);
+        }
       }
       await new Promise(resolve => setTimeout(resolve, 500));
     }
+    console.error('OpenCode: Server readiness timeout.');
     throw new Error('Server did not become ready in time');
   }
 
   async createSession(): Promise<string> {
-    const response = await fetch(`${this.baseUrl}/session`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
-    });
-    const data = await response.json();
-    this.sessionId = data.id;
-    return data.id;
+    console.log('OpenCode: Creating new session...');
+    try {
+      const response = await requestUrl({
+        url: `${this.baseUrl}/session`,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+        throw: false
+      });
+      
+      console.log(`OpenCode: Create session response status: ${response.status}`);
+      
+      if (response.status < 200 || response.status >= 300) {
+        console.error(`OpenCode: Failed to create session. Status: ${response.status}, Body: ${response.text}`);
+        throw new Error(`Server returned status ${response.status} when creating session`);
+      }
+
+      const data = response.json;
+      if (!data || !data.id) {
+        console.error('OpenCode: Session response missing ID:', data);
+        throw new Error('Invalid session response from server');
+      }
+
+      this.sessionId = data.id;
+      console.log(`OpenCode: Session created successfully with ID: ${this.sessionId}`);
+      return data.id;
+    } catch (error) {
+      console.error('OpenCode: Error in createSession:', error);
+      throw error;
+    }
   }
 
   async sendMessage(content: string, contextNote?: string): Promise<any> {
-    if (!this.sessionId) {
-      await this.createSession();
-    }
+    try {
+      if (!this.sessionId) {
+        await this.createSession();
+      }
 
-    const parts: object[] = [];
-    
-    if (contextNote) {
-      parts.push({
-        type: 'text',
-        content: `Context: ${contextNote}\n\n`,
+      console.log(`OpenCode: Sending message to session ${this.sessionId}...`);
+      const parts: object[] = [];
+      
+      if (contextNote) {
+        parts.push({
+          type: 'text',
+          text: `Context: ${contextNote}\n\n`,
+        });
+      }
+      
+      parts.push({ type: 'text', text: content });
+
+      const body = JSON.stringify({ parts });
+      console.log('OpenCode: Request body:', body);
+
+      const response = await requestUrl({
+        url: `${this.baseUrl}/session/${this.sessionId}/message`,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: body,
+        throw: false
       });
+
+      console.log(`OpenCode: Send message response status: ${response.status}`);
+
+      if (response.status < 200 || response.status >= 300) {
+        console.error(`OpenCode: Failed to send message. Status: ${response.status}, Body: ${response.text}`);
+        throw new Error(`Server returned status ${response.status} when sending message`);
+      }
+
+      console.log('OpenCode: Received response from server successfully.');
+      return response.json;
+    } catch (error) {
+      console.error('OpenCode: Error in sendMessage:', error);
+      throw error;
     }
-    
-    parts.push({ type: 'text', content });
-
-    const response = await fetch(`${this.baseUrl}/session/${this.sessionId}/message`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ parts }),
-    });
-
-    return response.json();
   }
 
   getSessionId(): string | null {
@@ -447,12 +555,12 @@ class OpenCodeSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('Server Port')
-      .setDesc('Port for OpenCode server (default: 5170)')
+      .setDesc('Port for OpenCode server (default: 4096)')
       .addText((text) =>
         text
           .setValue(String(this.plugin.settings.serverPort))
           .onChange(async (value) => {
-            this.plugin.settings.serverPort = parseInt(value) || 5170;
+            this.plugin.settings.serverPort = parseInt(value) || 4096;
             await this.plugin.saveSettings();
           })
       );
@@ -492,6 +600,21 @@ class OpenCodeSettingTab extends PluginSettingTab {
             this.plugin.settings.openCodePath = value || 'opencode';
             await this.plugin.saveSettings();
           })
+      );
+
+    new Setting(containerEl)
+      .setName('Debug Helper')
+      .setDesc('Print environment information to console to help diagnose startup issues.')
+      .addButton((btn) =>
+        btn.setButtonText('Log Debug Info').onClick(() => {
+          console.log('--- OpenCode Debug Info ---');
+          console.log('Platform:', process.platform);
+          console.log('Arch:', process.arch);
+          console.log('PATH:', process.env.PATH);
+          console.log('Settings Path:', this.plugin.settings.openCodePath);
+          console.log('Vault Path:', this.plugin.app.vault.getRoot().path);
+          console.log('---------------------------');
+        })
       );
   }
 }
@@ -536,6 +659,12 @@ class OpenCodeSidebarView extends View {
   }
 
   async onOpen(): Promise<void> {
+    console.log('OpenCode: Sidebar view opening. Current server state:', {
+      ready: this.plugin.isServerReady,
+      error: this.plugin.serverError
+    });
+    this.ready = this.plugin.isServerReady;
+    this.errorMessage = this.plugin.serverError;
     this.render();
   }
 
@@ -592,14 +721,22 @@ class OpenCodeSidebarView extends View {
   }
 
   private extractContent(response: any): string {
-    if (!response?.parts) return 'No response';
+    console.log('OpenCode: Extracting content from response:', response);
+    if (!response?.parts) {
+      console.warn('OpenCode: Response missing parts:', response);
+      return 'No response parts found in server output.';
+    }
     
     const texts = response.parts
       .filter((p: any) => p.type === 'text')
-      .map((p: any) => p.text)
+      .map((p: any) => p.text || p.content || '')
       .join('');
     
-    return texts || 'No response';
+    if (!texts) {
+      console.warn('OpenCode: No text found in response parts:', response.parts);
+    }
+    
+    return texts || 'Received empty response from OpenCode.';
   }
 
   private renderMessages() {

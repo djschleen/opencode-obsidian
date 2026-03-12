@@ -3,8 +3,8 @@
   "name": "OpenCode Sidebar",
   "version": "0.1.0",
   "description": "Chat with OpenCode AI about your notes in the sidebar",
-  "author": "Your Name",
-  "authorUrl": "",
+  "author": "DJ Schleen",
+  "authorUrl": "https://github.com/djschleen",
   "isDesktopOnly": true,
   "minAppVersion": "1.0.0"
 }
