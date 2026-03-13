@@ -359,7 +359,7 @@ export class ACPClient {
     }
   }
 
-  async sendMessage(message: string): Promise<string> {
+  async sendMessage(message: string): Promise<{ content: string; thoughts: string }> {
     if (!this.sessionId) {
       throw new Error('No active session');
     }
@@ -379,22 +379,20 @@ export class ACPClient {
       this.sendRequest('session/prompt', {
         sessionId: this.sessionId,
         messageId,
-        prompt: {
-          role: 'user',
-          parts: [
-            {
-              content_type: 'text/plain',
-              content: message,
-            },
-          ],
-        },
+        prompt: [
+          {
+            type: 'text',
+            text: message,
+          },
+        ],
       }).catch(reject);
     });
 
     const content = this.currentMessageContent;
+    const thoughts = this.currentThoughts;
     this.currentMessageContent = '';
-    console.log('OpenCode: Returning content:', content);
-    return content;
+    console.log('OpenCode: Returning content:', content, 'thoughts:', thoughts);
+    return { content, thoughts };
   }
 
   async cancelMessage(): Promise<void> {
@@ -432,6 +430,14 @@ export class ACPClient {
   hasSession(): boolean {
     return this.sessionId !== null;
   }
+
+  getCurrentThoughts(): string {
+    return this.currentThoughts;
+  }
+
+  isThinking(): boolean {
+    return this.pendingMessageResolve !== null && this.currentMessageContent === '';
+  }
 }
 
 export class OpenCodeService {
@@ -441,7 +447,15 @@ export class OpenCodeService {
     this.acpClient = acpClient;
   }
 
-  async sendMessage(message: string): Promise<string> {
+  async sendMessage(message: string): Promise<{ content: string; thoughts: string }> {
     return this.acpClient.sendMessage(message);
+  }
+
+  getCurrentThoughts(): string {
+    return this.acpClient.getCurrentThoughts();
+  }
+
+  isThinking(): boolean {
+    return this.acpClient.isThinking();
   }
 }

@@ -7,6 +7,7 @@ interface OpenCodeSettings {
   defaultContext: 'current' | 'vault';
   vaultPath: string;
   openCodePath: string;
+  showThoughts: boolean;
 }
 
 const DEFAULT_SETTINGS: OpenCodeSettings = {
@@ -14,6 +15,7 @@ const DEFAULT_SETTINGS: OpenCodeSettings = {
   defaultContext: 'current',
   vaultPath: '',
   openCodePath: 'opencode',
+  showThoughts: true,
 };
 
 export default class OpenCodeSidebar extends Plugin {
@@ -75,6 +77,7 @@ export default class OpenCodeSidebar extends Plugin {
   display: flex;
   flex-direction: column;
   height: 100%;
+  min-height: 0;
   padding: 0;
   box-sizing: border-box;
 }
@@ -132,6 +135,7 @@ export default class OpenCodeSidebar extends Plugin {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-height: 0;
 }
 
 .opencode-message {
@@ -177,6 +181,7 @@ export default class OpenCodeSidebar extends Plugin {
   border-top: 1px solid var(--background-modifier-border);
   display: flex;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 .opencode-input {
@@ -248,6 +253,57 @@ export default class OpenCodeSidebar extends Plugin {
 
 .opencode-retry-btn:hover {
   background-color: var(--background-modifier-hover);
+}
+
+.opencode-message-thoughts {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--background-modifier-border);
+}
+
+.opencode-thoughts-header {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.opencode-thoughts-toggle {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.opencode-thoughts-toggle:hover {
+  color: var(--text-normal);
+}
+
+.opencode-thoughts-content {
+  margin-top: 8px;
+  padding: 8px;
+  background-color: var(--background-secondary);
+  border-radius: 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+  font-style: italic;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.opencode-thinking-indicator {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background-color: var(--text-muted);
+  animation: opencode-pulse 1.4s infinite ease-in-out both;
+}
+
+.opencode-thinking-indicator:nth-child(1) { animation-delay: -0.32s; }
+.opencode-thinking-indicator:nth-child(2) { animation-delay: -0.16s; }
+
+@keyframes opencode-pulse {
+  0%, 80%, 100% { transform: scale(0); }
+  40% { transform: scale(1); }
 }
 `;
     const styleEl = document.createElement('style');
@@ -467,6 +523,18 @@ class OpenCodeSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
+      .setName('Show Thoughts')
+      .setDesc('Display agent thinking/thoughts in chat')
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.showThoughts)
+          .onChange(async (value) => {
+            this.plugin.settings.showThoughts = value;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
       .setName('Debug Helper')
       .setDesc('Print environment information to console to help diagnose startup issues.')
       .addButton((btn) =>
@@ -486,6 +554,7 @@ class OpenCodeSettingTab extends PluginSettingTab {
 interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
+  thoughts?: string;
 }
 
 class OpenCodeSidebarView extends View {
@@ -497,6 +566,7 @@ class OpenCodeSidebarView extends View {
   private inputEl: HTMLTextAreaElement | null = null;
   private messagesContainer: HTMLElement | null = null;
   private isLoading = false;
+  private isThinking = false;
 
   constructor(leaf: WorkspaceLeaf, plugin: OpenCodeSidebar) {
     super(leaf);
@@ -546,8 +616,9 @@ class OpenCodeSidebarView extends View {
     this.messages.push({ role: 'user', content });
     this.renderMessages();
     this.isLoading = true;
+    this.isThinking = true;
 
-    this.messages.push({ role: 'assistant', content: 'Thinking...' });
+    this.messages.push({ role: 'assistant', content: '' });
     this.renderMessages();
 
     try {
@@ -568,12 +639,14 @@ class OpenCodeSidebarView extends View {
 
       const messageToSend = contextInfo ? `${contextInfo}\n\n${content}` : content;
       
-      const responseContent = await openCodeService.sendMessage(messageToSend);
+      const response = await openCodeService.sendMessage(messageToSend);
       
+      this.isThinking = false;
       this.messages.pop();
-      this.messages.push({ role: 'assistant', content: responseContent });
+      this.messages.push({ role: 'assistant', content: response.content, thoughts: response.thoughts });
       this.renderMessages();
     } catch (error) {
+      this.isThinking = false;
       this.messages.pop();
       this.messages.push({ 
         role: 'assistant', 
@@ -595,8 +668,26 @@ class OpenCodeSidebarView extends View {
         cls: `opencode-message opencode-message-${msg.role}`
       });
       
-      msgEl.createDiv({ cls: 'opencode-message-role', text: msg.role === 'user' ? 'You' : 'OpenCode' });
-      msgEl.createDiv({ cls: 'opencode-message-content', text: msg.content });
+      if (msg.role === 'assistant' && !msg.content && this.isThinking) {
+        const thinkingEl = msgEl.createDiv({ cls: 'opencode-message-content' });
+        thinkingEl.innerHTML = '<span class="opencode-thinking-indicator"></span><span class="opencode-thinking-indicator"></span><span class="opencode-thinking-indicator"></span>';
+      } else {
+        msgEl.createDiv({ cls: 'opencode-message-content', text: msg.content });
+      }
+
+      if (msg.role === 'assistant' && msg.thoughts && this.plugin.settings.showThoughts && msg.thoughts.trim()) {
+        const thoughtsEl = msgEl.createDiv({ cls: 'opencode-message-thoughts' });
+        const thoughtsHeader = thoughtsEl.createDiv({ cls: 'opencode-thoughts-header' });
+        const toggleSpan = thoughtsHeader.createSpan({ text: 'Show thoughts', cls: 'opencode-thoughts-toggle' });
+        
+        const thoughtsContent = thoughtsEl.createDiv({ cls: 'opencode-thoughts-content', text: msg.thoughts });
+        thoughtsContent.hidden = true;
+        
+        thoughtsHeader.onclick = () => {
+          thoughtsContent.hidden = !thoughtsContent.hidden;
+          toggleSpan.textContent = thoughtsContent.hidden ? 'Show thoughts' : 'Hide thoughts';
+        };
+      }
     }
 
     this.messagesContainer.scrollTop = this.messagesContainer.scrollHeight;
