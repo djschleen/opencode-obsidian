@@ -1,5 +1,7 @@
 import { App, Plugin, PluginSettingTab, Setting, View, WorkspaceLeaf, requestUrl } from 'obsidian';
 import { spawn, ChildProcess } from 'child_process';
+import { OpenCodeService } from './opencode-service';
+import { createOpencodeClient, OpencodeClient } from '@opencode-ai/sdk';
 
 interface OpenCodeSettings {
   serverPort: number;
@@ -20,7 +22,7 @@ const DEFAULT_SETTINGS: OpenCodeSettings = {
 export default class OpenCodeSidebar extends Plugin {
   settings = DEFAULT_SETTINGS;
   private processManager: ProcessManager | null = null;
-  private apiClient: OpenCodeApiClient | null = null;
+  private openCodeService: OpenCodeService | null = null;
   private sidebarView: OpenCodeSidebarView | null = null;
   public isServerReady = false;
   public serverError: string | null = null;
@@ -266,12 +268,16 @@ export default class OpenCodeSidebar extends Plugin {
       return;
     }
 
-    this.apiClient = new OpenCodeApiClient(this.settings.serverPort);
+    const sdkClient = createOpencodeClient({
+        baseUrl: `http://localhost:${this.settings.serverPort}`,
+    });
+
+    this.openCodeService = new OpenCodeService(sdkClient);
 
     // First check if a server is already running
     try {
       console.log(`OpenCode: Checking for existing server on port ${this.settings.serverPort}...`);
-      await this.apiClient.waitForReady(5); // Short wait to check if already up
+      await this.openCodeService.healthCheck();
       console.log('OpenCode: Server already running locally. Using existing instance.');
       this.isServerReady = true;
       this.serverError = null;
@@ -296,7 +302,9 @@ export default class OpenCodeSidebar extends Plugin {
     try {
       await this.processManager.start();
       console.log('OpenCode: Process started, waiting for health check to pass...');
-      await this.apiClient.waitForReady();
+      // A simple wait, then check
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      await this.openCodeService.healthCheck();
       console.log('OpenCode: Health check passed. Server is ready.');
       
       this.isServerReady = true;
@@ -318,14 +326,14 @@ export default class OpenCodeSidebar extends Plugin {
     if (this.processManager) {
       await this.processManager.stop();
       this.processManager = null;
-      this.apiClient = null;
+      this.openCodeService = null;
     }
     this.isServerReady = false;
     this.serverError = null;
   }
 
-  getApiClient(): OpenCodeApiClient | null {
-    return this.apiClient;
+  getOpenCodeService(): OpenCodeService | null {
+    return this.openCodeService;
   }
 
   getActiveFile(): string | null {
@@ -426,119 +434,6 @@ class ProcessManager {
   }
 }
 
-class OpenCodeApiClient {
-  private baseUrl: string;
-  private sessionId: string | null = null;
-
-  constructor(port: number) {
-    this.baseUrl = `http://localhost:${port}`;
-  }
-
-  async waitForReady(maxAttempts = 30): Promise<void> {
-    console.log(`OpenCode: Waiting for server to be ready (max attempts: ${maxAttempts})...`);
-    for (let i = 0; i < maxAttempts; i++) {
-      try {
-        const url = `${this.baseUrl}/global/health`;
-        const response = await requestUrl({ url, method: 'GET', throw: false });
-        if (response.status >= 200 && response.status < 300) {
-          console.log(`OpenCode: Server is healthy at ${url}`);
-          return;
-        }
-        console.log(`OpenCode: Health check returned status ${response.status}`);
-      } catch (e) {
-        // Server not ready yet
-        if (i % 5 === 0 && i > 0) {
-          console.log(`OpenCode: Still waiting for server (${i}/${maxAttempts})...`);
-        }
-      }
-      await new Promise(resolve => setTimeout(resolve, 500));
-    }
-    console.error('OpenCode: Server readiness timeout.');
-    throw new Error('Server did not become ready in time');
-  }
-
-  async createSession(): Promise<string> {
-    console.log('OpenCode: Creating new session...');
-    try {
-      const response = await requestUrl({
-        url: `${this.baseUrl}/session`,
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
-        throw: false
-      });
-      
-      console.log(`OpenCode: Create session response status: ${response.status}`);
-      
-      if (response.status < 200 || response.status >= 300) {
-        console.error(`OpenCode: Failed to create session. Status: ${response.status}, Body: ${response.text}`);
-        throw new Error(`Server returned status ${response.status} when creating session`);
-      }
-
-      const data = response.json;
-      if (!data || !data.id) {
-        console.error('OpenCode: Session response missing ID:', data);
-        throw new Error('Invalid session response from server');
-      }
-
-      this.sessionId = data.id;
-      console.log(`OpenCode: Session created successfully with ID: ${this.sessionId}`);
-      return data.id;
-    } catch (error) {
-      console.error('OpenCode: Error in createSession:', error);
-      throw error;
-    }
-  }
-
-  async sendMessage(content: string, contextNote?: string): Promise<any> {
-    try {
-      if (!this.sessionId) {
-        await this.createSession();
-      }
-
-      console.log(`OpenCode: Sending message to session ${this.sessionId}...`);
-      const parts: object[] = [];
-      
-      if (contextNote) {
-        parts.push({
-          type: 'text',
-          text: `Context: ${contextNote}\n\n`,
-        });
-      }
-      
-      parts.push({ type: 'text', text: content });
-
-      const body = JSON.stringify({ parts });
-      console.log('OpenCode: Request body:', body);
-
-      const response = await requestUrl({
-        url: `${this.baseUrl}/session/${this.sessionId}/message`,
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: body,
-        throw: false
-      });
-
-      console.log(`OpenCode: Send message response status: ${response.status}`);
-
-      if (response.status < 200 || response.status >= 300) {
-        console.error(`OpenCode: Failed to send message. Status: ${response.status}, Body: ${response.text}`);
-        throw new Error(`Server returned status ${response.status} when sending message`);
-      }
-
-      console.log('OpenCode: Received response from server successfully.');
-      return response.json;
-    } catch (error) {
-      console.error('OpenCode: Error in sendMessage:', error);
-      throw error;
-    }
-  }
-
-  getSessionId(): string | null {
-    return this.sessionId;
-  }
-}
-
 class OpenCodeSettingTab extends PluginSettingTab {
   plugin: OpenCodeSidebar;
 
@@ -633,6 +528,7 @@ class OpenCodeSidebarView extends View {
   private inputEl: HTMLTextAreaElement | null = null;
   private messagesContainer: HTMLElement | null = null;
   private isLoading = false;
+  private sessionId: string | null = null;
 
   constructor(leaf: WorkspaceLeaf, plugin: OpenCodeSidebar) {
     super(leaf);
@@ -666,6 +562,14 @@ class OpenCodeSidebarView extends View {
     this.ready = this.plugin.isServerReady;
     this.errorMessage = this.plugin.serverError;
     this.render();
+
+    if (this.ready && !this.sessionId) {
+      this.plugin.getOpenCodeService()?.createSession().then(session => {
+        if (session) {
+          this.sessionId = session.id;
+        }
+      });
+    }
   }
 
   async onClose(): Promise<void> {
@@ -687,8 +591,8 @@ class OpenCodeSidebarView extends View {
     this.renderMessages();
 
     try {
-      const apiClient = this.plugin.getApiClient();
-      if (!apiClient) {
+      const openCodeService = this.plugin.getOpenCodeService();
+      if (!openCodeService) {
         throw new Error('API client not available');
       }
 
@@ -702,7 +606,18 @@ class OpenCodeSidebarView extends View {
         contextInfo = 'Entire vault';
       }
 
-      const response = await apiClient.sendMessage(content, contextInfo);
+      const messageToSend = contextInfo ? `${contextInfo}\n\n${content}` : content;
+
+      if (!this.sessionId) {
+          const session = await openCodeService.createSession();
+          if (session) {
+            this.sessionId = session.id;
+          } else {
+            throw new Error('Could not create a session');
+          }
+      }
+      
+      const response = await openCodeService.sendMessage(this.sessionId, messageToSend);
       
       this.messages.pop();
       const responseContent = this.extractContent(response);
