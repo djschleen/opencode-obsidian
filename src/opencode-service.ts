@@ -27,6 +27,84 @@ interface JSONRPCNotification {
   params?: Record<string, unknown>;
 }
 
+export interface ACPMessagePart {
+  content_type: string;
+  content?: string;
+  content_url?: string;
+  content_encoding?: 'plain' | 'base64';
+  name?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface ACPMessage {
+  role: 'user' | 'agent' | `agent/${string}`;
+  parts: ACPMessagePart[];
+}
+
+export type SessionUpdateType = 
+  | 'agent_thought_chunk'
+  | 'agent_message_chunk'
+  | 'user_message_chunk'
+  | 'agent_tool_use_chunk'
+  | 'agent_tool_result_chunk'
+  | 'resource_opened'
+  | 'resource_closed'
+  | 'status_update'
+  | 'authentication_hint'
+  | 'message_id'
+  | 'usage_update'
+  | 'error'
+  | 'completed';
+
+export interface ACPContentBlock {
+  type: string;
+  text?: string;
+  annotations?: unknown[];
+}
+
+export interface ACPSessionUpdate {
+  sessionUpdate: SessionUpdateType;
+  content?: ACPContentBlock;
+  messageId?: string;
+  name?: string;
+  used?: number;
+  size?: number;
+  cost?: { amount: number; currency: string };
+  status?: string;
+  toolName?: string;
+  toolInput?: Record<string, unknown>;
+  resourceUri?: string;
+  error?: string;
+}
+
+export interface ACPToolCall {
+  name: string;
+  input: Record<string, unknown>;
+  id: string;
+}
+
+export interface ACPToolResult {
+  toolCallId: string;
+  result: string;
+  isError?: boolean;
+}
+
+export interface ACPResource {
+  uri: string;
+  mimeType?: string;
+  name?: string;
+}
+
+export interface ACPMessageEvent {
+  role: 'user' | 'agent' | `agent/${string}`;
+  content: string;
+  messageId?: string;
+}
+
+export interface ACPErrorEvent {
+  error: string;
+}
+
 export class ACPClient {
   private processManager: ProcessManagerInterface;
   private requestId = 0;
@@ -34,8 +112,16 @@ export class ACPClient {
   private messageBuffer = '';
   private initialized = false;
   private sessionId: string | null = null;
+  private agentCapabilities: Record<string, unknown> = {};
+  private agentInfo: Record<string, string> = {};
+  
   private currentMessageContent = '';
+  private currentThoughts = '';
   private pendingMessageResolve: ((value: string) => void) | null = null;
+  
+  private toolCalls: ACPToolCall[] = [];
+  private toolResults: ACPToolResult[] = [];
+  private messageHistory: ACPMessageEvent[] = [];
 
   constructor(processManager: ProcessManagerInterface) {
     this.processManager = processManager;
@@ -91,27 +177,119 @@ export class ACPClient {
     
     if (message.method === 'session/update' && message.params) {
       const params = message.params as Record<string, unknown>;
-      const update = params.update as Record<string, unknown>;
+      const update = params.update as ACPSessionUpdate;
       
       if (!update) return;
       
-      const sessionUpdateType = update.sessionUpdate as string;
-      const content = update.content as Record<string, unknown>;
-      
-      console.log('OpenCode: Session update type:', sessionUpdateType);
-      
-      if (sessionUpdateType === 'agent_message_chunk' || sessionUpdateType === 'agent_thought_chunk') {
-        if (content?.text && typeof content.text === 'string') {
-          this.currentMessageContent += content.text;
-          console.log('OpenCode: Added content:', content.text);
+      this.handleSessionUpdate(update);
+    }
+  }
+
+  private handleSessionUpdate(update: ACPSessionUpdate): void {
+    const { sessionUpdate: updateType, content, messageId } = update;
+    
+    console.log('OpenCode: Session update type:', updateType);
+    
+    switch (updateType) {
+      case 'agent_thought_chunk':
+        if (content?.text) {
+          this.currentThoughts += content.text;
+          console.log('OpenCode: Thought chunk:', content.text);
         }
-      } else if (sessionUpdateType === 'usage_update') {
-        console.log('OpenCode: Usage update, content so far:', this.currentMessageContent);
+        break;
+        
+      case 'agent_message_chunk':
+        if (content?.text) {
+          this.currentMessageContent += content.text;
+          console.log('OpenCode: Message chunk:', content.text);
+        }
+        break;
+        
+      case 'user_message_chunk':
+        if (content?.text) {
+          this.messageHistory.push({
+            role: 'user',
+            content: content.text,
+            messageId,
+          });
+          console.log('OpenCode: User message chunk:', content.text);
+        }
+        break;
+        
+      case 'agent_tool_use_chunk':
+        const toolCall: ACPToolCall = {
+          name: update.toolName || 'unknown',
+          input: update.toolInput || {},
+          id: messageId || Math.random().toString(36).substr(2, 9),
+        };
+        this.toolCalls.push(toolCall);
+        console.log('OpenCode: Tool use:', toolCall.name, toolCall.input);
+        break;
+        
+      case 'agent_tool_result_chunk':
+        const toolResult: ACPToolResult = {
+          toolCallId: messageId || this.toolCalls[this.toolCalls.length - 1]?.id || '',
+          result: content?.text || '',
+          isError: update.error !== undefined,
+        };
+        this.toolResults.push(toolResult);
+        console.log('OpenCode: Tool result:', toolResult);
+        break;
+        
+      case 'resource_opened':
+        if (update.resourceUri) {
+          console.log('OpenCode: Resource opened:', update.resourceUri);
+        }
+        break;
+        
+      case 'resource_closed':
+        if (update.resourceUri) {
+          console.log('OpenCode: Resource closed:', update.resourceUri);
+        }
+        break;
+        
+      case 'status_update':
+        console.log('OpenCode: Status update:', update.status);
+        break;
+        
+      case 'authentication_hint':
+        console.log('OpenCode: Authentication hint received');
+        break;
+        
+      case 'message_id':
+        console.log('OpenCode: Message ID:', messageId);
+        break;
+        
+      case 'usage_update':
+        console.log('OpenCode: Usage update:', {
+          used: update.used,
+          size: update.size,
+          cost: update.cost,
+          thoughts: this.currentThoughts,
+          message: this.currentMessageContent,
+        });
         if (this.pendingMessageResolve) {
           this.pendingMessageResolve(this.currentMessageContent);
           this.pendingMessageResolve = null;
+          this.currentThoughts = '';
         }
-      }
+        break;
+        
+      case 'error':
+        console.error('OpenCode: Agent error:', update.error);
+        break;
+        
+      case 'completed':
+        console.log('OpenCode: Session completed');
+        if (this.pendingMessageResolve) {
+          this.pendingMessageResolve(this.currentMessageContent);
+          this.pendingMessageResolve = null;
+          this.currentThoughts = '';
+        }
+        break;
+        
+      default:
+        console.log('OpenCode: Unknown update type:', updateType);
     }
   }
 
@@ -154,9 +332,20 @@ export class ACPClient {
         name: 'opencode-sidebar',
         version: '0.1.0',
       },
-    });
+    }) as {
+      protocolVersion: number;
+      agentCapabilities: Record<string, unknown>;
+      agentInfo: Record<string, string>;
+      authMethods: unknown[];
+    } | undefined;
 
     console.log('OpenCode: Initialize result:', result);
+    
+    if (result) {
+      this.agentCapabilities = result.agentCapabilities || {};
+      this.agentInfo = result.agentInfo || {};
+    }
+    
     this.initialized = true;
 
     const sessionResult = await this.sendRequest('session/new', {
@@ -176,6 +365,11 @@ export class ACPClient {
     }
 
     this.currentMessageContent = '';
+    this.currentThoughts = '';
+    this.toolCalls = [];
+    this.toolResults = [];
+
+    const messageId = Math.random().toString(36).substr(2, 9);
 
     await new Promise<unknown>((resolve, reject) => {
       this.pendingMessageResolve = (content: string) => {
@@ -184,12 +378,16 @@ export class ACPClient {
       
       this.sendRequest('session/prompt', {
         sessionId: this.sessionId,
-        prompt: [
-          {
-            type: 'text',
-            text: message,
-          },
-        ],
+        messageId,
+        prompt: {
+          role: 'user',
+          parts: [
+            {
+              content_type: 'text/plain',
+              content: message,
+            },
+          ],
+        },
       }).catch(reject);
     });
 
@@ -199,12 +397,40 @@ export class ACPClient {
     return content;
   }
 
-  async stopCompletion(): Promise<void> {
+  async cancelMessage(): Promise<void> {
     if (this.sessionId) {
       await this.sendRequest('session/cancel', {
         sessionId: this.sessionId,
       });
     }
+  }
+
+  getToolCalls(): ACPToolCall[] {
+    return [...this.toolCalls];
+  }
+
+  getToolResults(): ACPToolResult[] {
+    return [...this.toolResults];
+  }
+
+  getMessageHistory(): ACPMessageEvent[] {
+    return [...this.messageHistory];
+  }
+
+  getAgentCapabilities(): Record<string, unknown> {
+    return { ...this.agentCapabilities };
+  }
+
+  getAgentInfo(): Record<string, string> {
+    return { ...this.agentInfo };
+  }
+
+  isInitialized(): boolean {
+    return this.initialized;
+  }
+
+  hasSession(): boolean {
+    return this.sessionId !== null;
   }
 }
 
