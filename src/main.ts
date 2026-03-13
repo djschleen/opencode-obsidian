@@ -1,10 +1,8 @@
-import { App, Plugin, PluginSettingTab, Setting, View, WorkspaceLeaf, requestUrl } from 'obsidian';
+import { App, Plugin, PluginSettingTab, Setting, View, WorkspaceLeaf } from 'obsidian';
 import { spawn, ChildProcess } from 'child_process';
-import { OpenCodeService } from './opencode-service';
-import { createOpencodeClient, OpencodeClient } from '@opencode-ai/sdk';
+import { OpenCodeService, ACPClient } from './opencode-service';
 
 interface OpenCodeSettings {
-  serverPort: number;
   autoStartServer: boolean;
   defaultContext: 'current' | 'vault';
   vaultPath: string;
@@ -12,7 +10,6 @@ interface OpenCodeSettings {
 }
 
 const DEFAULT_SETTINGS: OpenCodeSettings = {
-  serverPort: 4096,
   autoStartServer: true,
   defaultContext: 'current',
   vaultPath: '',
@@ -22,6 +19,7 @@ const DEFAULT_SETTINGS: OpenCodeSettings = {
 export default class OpenCodeSidebar extends Plugin {
   settings = DEFAULT_SETTINGS;
   private processManager: ProcessManager | null = null;
+  private acpClient: ACPClient | null = null;
   private openCodeService: OpenCodeService | null = null;
   private sidebarView: OpenCodeSidebarView | null = null;
   public isServerReady = false;
@@ -258,36 +256,11 @@ export default class OpenCodeSidebar extends Plugin {
   }
 
   async startServer() {
-    console.log('OpenCode: Initializing server startup...');
+    console.log('OpenCode: Initializing ACP server...');
     
-    // Log PATH to help debug spawn errors
-    console.log('OpenCode: Current process.env.PATH:', process.env.PATH);
-
     if (this.processManager) {
       console.log('OpenCode: Process manager already exists, skipping initialization.');
       return;
-    }
-
-    const sdkClient = createOpencodeClient({
-        baseUrl: `http://localhost:${this.settings.serverPort}`,
-    });
-
-    this.openCodeService = new OpenCodeService(sdkClient);
-
-    // First check if a server is already running
-    try {
-      console.log(`OpenCode: Checking for existing server on port ${this.settings.serverPort}...`);
-      await this.openCodeService.healthCheck();
-      console.log('OpenCode: Server already running locally. Using existing instance.');
-      this.isServerReady = true;
-      this.serverError = null;
-      if (this.sidebarView) {
-        this.sidebarView.setReady(true);
-      }
-      return;
-    } catch {
-      // Not running, proceed to start
-      console.log('OpenCode: No existing server found. Proceeding to start new instance.');
     }
 
     const vaultPath = this.settings.vaultPath || (this.app.vault.adapter as any).getBasePath?.() || this.app.vault.getRoot().path;
@@ -295,17 +268,18 @@ export default class OpenCodeSidebar extends Plugin {
 
     this.processManager = new ProcessManager(
       this.settings.openCodePath,
-      this.settings.serverPort,
       vaultPath
     );
 
     try {
       await this.processManager.start();
-      console.log('OpenCode: Process started, waiting for health check to pass...');
-      // A simple wait, then check
-      await new Promise(resolve => setTimeout(resolve, 1000));
-      await this.openCodeService.healthCheck();
-      console.log('OpenCode: Health check passed. Server is ready.');
+      console.log('OpenCode: ACP process started.');
+      
+      this.acpClient = new ACPClient(this.processManager);
+      await this.acpClient.initialize(vaultPath);
+      console.log('OpenCode: ACP client initialized.');
+
+      this.openCodeService = new OpenCodeService(this.acpClient);
       
       this.isServerReady = true;
       this.serverError = null;
@@ -313,7 +287,7 @@ export default class OpenCodeSidebar extends Plugin {
         this.sidebarView.setReady(true);
       }
     } catch (error) {
-      console.error('OpenCode: Failed to start server:', error);
+      console.error('OpenCode: Failed to start ACP server:', error);
       this.isServerReady = false;
       this.serverError = `Failed to start OpenCode server: ${error instanceof Error ? error.message : String(error)}`;
       if (this.sidebarView) {
@@ -326,6 +300,7 @@ export default class OpenCodeSidebar extends Plugin {
     if (this.processManager) {
       await this.processManager.stop();
       this.processManager = null;
+      this.acpClient = null;
       this.openCodeService = null;
     }
     this.isServerReady = false;
@@ -352,22 +327,20 @@ export default class OpenCodeSidebar extends Plugin {
 
 class ProcessManager {
   private process: ChildProcess | null = null;
-  private port: number;
   private openCodePath: string;
   private vaultPath: string;
 
-  constructor(openCodePath: string, port: number, vaultPath: string) {
+  constructor(openCodePath: string, vaultPath: string) {
     this.openCodePath = openCodePath;
-    this.port = port;
     this.vaultPath = vaultPath;
   }
 
   async start(): Promise<void> {
     return new Promise((resolve, reject) => {
-      console.log(`OpenCode: Spawning process: ${this.openCodePath} serve --port ${this.port}`);
-      this.process = spawn(this.openCodePath, ['serve', '--port', String(this.port)], {
+      console.log(`OpenCode: Spawning process: ${this.openCodePath} acp`);
+      this.process = spawn(this.openCodePath, ['acp'], {
         cwd: this.vaultPath,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: ['pipe', 'pipe', 'pipe'],
       });
 
       if (!this.process || !this.process.stdout || !this.process.stderr) {
@@ -432,6 +405,14 @@ class ProcessManager {
   isRunning(): boolean {
     return this.process !== null;
   }
+
+  getStdin(): NodeJS.WritableStream | null {
+    return this.process?.stdin || null;
+  }
+
+  getStdout(): NodeJS.ReadableStream | null {
+    return this.process?.stdout || null;
+  }
 }
 
 class OpenCodeSettingTab extends PluginSettingTab {
@@ -447,18 +428,6 @@ class OpenCodeSettingTab extends PluginSettingTab {
     containerEl.empty();
 
     containerEl.createEl('h2', { text: 'OpenCode Sidebar Settings' });
-
-    new Setting(containerEl)
-      .setName('Server Port')
-      .setDesc('Port for OpenCode server (default: 4096)')
-      .addText((text) =>
-        text
-          .setValue(String(this.plugin.settings.serverPort))
-          .onChange(async (value) => {
-            this.plugin.settings.serverPort = parseInt(value) || 4096;
-            await this.plugin.saveSettings();
-          })
-      );
 
     new Setting(containerEl)
       .setName('Auto-start Server')
@@ -528,7 +497,6 @@ class OpenCodeSidebarView extends View {
   private inputEl: HTMLTextAreaElement | null = null;
   private messagesContainer: HTMLElement | null = null;
   private isLoading = false;
-  private sessionId: string | null = null;
 
   constructor(leaf: WorkspaceLeaf, plugin: OpenCodeSidebar) {
     super(leaf);
@@ -562,14 +530,6 @@ class OpenCodeSidebarView extends View {
     this.ready = this.plugin.isServerReady;
     this.errorMessage = this.plugin.serverError;
     this.render();
-
-    if (this.ready && !this.sessionId) {
-      this.plugin.getOpenCodeService()?.createSession().then(session => {
-        if (session) {
-          this.sessionId = session.id;
-        }
-      });
-    }
   }
 
   async onClose(): Promise<void> {
@@ -607,20 +567,10 @@ class OpenCodeSidebarView extends View {
       }
 
       const messageToSend = contextInfo ? `${contextInfo}\n\n${content}` : content;
-
-      if (!this.sessionId) {
-          const session = await openCodeService.createSession();
-          if (session) {
-            this.sessionId = session.id;
-          } else {
-            throw new Error('Could not create a session');
-          }
-      }
       
-      const response = await openCodeService.sendMessage(this.sessionId, messageToSend);
+      const responseContent = await openCodeService.sendMessage(messageToSend);
       
       this.messages.pop();
-      const responseContent = this.extractContent(response);
       this.messages.push({ role: 'assistant', content: responseContent });
       this.renderMessages();
     } catch (error) {
@@ -633,25 +583,6 @@ class OpenCodeSidebarView extends View {
     }
 
     this.isLoading = false;
-  }
-
-  private extractContent(response: any): string {
-    console.log('OpenCode: Extracting content from response:', response);
-    if (!response?.parts) {
-      console.warn('OpenCode: Response missing parts:', response);
-      return 'No response parts found in server output.';
-    }
-    
-    const texts = response.parts
-      .filter((p: any) => p.type === 'text')
-      .map((p: any) => p.text || p.content || '')
-      .join('');
-    
-    if (!texts) {
-      console.warn('OpenCode: No text found in response parts:', response.parts);
-    }
-    
-    return texts || 'Received empty response from OpenCode.';
   }
 
   private renderMessages() {

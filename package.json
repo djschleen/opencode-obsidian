@@ -4,8 +4,8 @@
   "description": "Chat with OpenCode AI about your notes in the sidebar",
   "main": "dist/main.js",
   "scripts": {
-    "build": "tsc && cp manifest.json dist/",
-    "dev": "tsc -w"
+    "build": "esbuild src/main.ts --bundle --platform=node --outfile=dist/main.js --external:obsidian --external:child_process && cp manifest.json dist/",
+    "dev": "esbuild src/main.ts --bundle --platform=node --outfile=dist/main.js --external:obsidian --external:child_process --watch"
   },
   "keywords": ["obsidian", "plugin", "opencode", "ai"],
   "author": "",
